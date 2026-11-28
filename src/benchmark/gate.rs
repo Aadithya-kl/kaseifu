@@ -79,7 +79,8 @@ pub fn sample_files(files: &[ScatterFile], count: usize) -> Vec<&ScatterFile> {
 
 /// A content word that proves the *body* is indexed: the document's own
 /// `<DOCNO>` when it has one, otherwise its longest plain word, skipping
-/// anything the file name would already match.
+/// anything the file name would already match. A `<DOCNO>` that cannot sit
+/// inside the quoted Spotlight literal (`"` or `\`) is not used.
 pub fn content_token(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_string_lossy().to_lowercase();
     let bytes = std::fs::read(path).ok()?;
@@ -110,7 +111,7 @@ fn docno_token(head: &str) -> Option<String> {
     let rest = &head[start..];
     let end = rest.to_lowercase().find("</docno>")?;
     let value = rest[..end].trim();
-    if value.is_empty() {
+    if value.is_empty() || value.contains(['"', '\\']) {
         None
     } else {
         Some(value.to_string())
@@ -357,6 +358,23 @@ mod tests {
         let name_only = dir.join("documented.txt");
         std::fs::write(&name_only, "documented material appears here\n").unwrap();
         assert_eq!(content_token(&name_only).as_deref(), Some("material"));
+
+        // A docno that would end the quoted query literal falls back to a
+        // plain word instead of being embedded in the content query.
+        let quoted = dir.join("9c1d0e2a.txt");
+        std::fs::write(
+            &quoted,
+            "<DOC>\n<DOCNO>FBIS3\"-1</DOCNO>\nsome body material\n",
+        )
+        .unwrap();
+        assert_eq!(content_token(&quoted).as_deref(), Some("material"));
+        let backslash = dir.join("4b7e6f10.txt");
+        std::fs::write(
+            &backslash,
+            "<DOC>\n<DOCNO>FBIS3\\1</DOCNO>\nsome body material\n",
+        )
+        .unwrap();
+        assert_eq!(content_token(&backslash).as_deref(), Some("material"));
 
         let nothing = dir.join("x.txt");
         std::fs::write(&nothing, "a b c\n").unwrap();
