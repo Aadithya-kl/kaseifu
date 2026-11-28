@@ -1879,6 +1879,7 @@ class IngestTest(unittest.TestCase):
             (b"A/B", "slash"),
             (b"A\\B", "backslash"),
             (b"A:B", "colon"),
+            (b'A"B', "double quote"),
             (b"bad\x01value", "control"),
             (b".", "dot"),
             (b"..", "dotdot"),
