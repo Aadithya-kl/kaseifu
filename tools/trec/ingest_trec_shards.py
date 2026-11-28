@@ -788,6 +788,13 @@ def _validate_docno(
             "%s: unsafe docno %s: control character"
             % (context, _quote(_display(value)))
         )
+    # kaseifu-bench refuses the same id: its index gate embeds the file name
+    # in a double-quoted Spotlight string, which a quote would end early.
+    if b'"' in value:
+        raise IngestFailure(
+            "%s: unsafe docno %s: double quote"
+            % (context, _quote(_display(value)))
+        )
     if value.startswith(b"."):
         raise IngestFailure(
             "%s: unsafe docno %s: leading dot (. and .. included)"
