@@ -283,6 +283,13 @@ fn validate_docno(doc_id: &str) -> Result<()> {
     {
         anyhow::bail!("unsafe docno {doc_id:?}: path separator, colon or control character");
     }
+    // The gate embeds the file name in a double-quoted Spotlight string
+    // (`kMDItemFSName == "<name>"`), so a quote would end the literal early.
+    // Refusing it here keeps the names scatter writes and the names the gate
+    // can query the same set.
+    if doc_id.contains('"') {
+        anyhow::bail!("unsafe docno {doc_id:?}: a double quote breaks the Spotlight query");
+    }
     if doc_id.len() > 251 {
         anyhow::bail!(
             "unsafe docno {doc_id:?}: {} bytes; at most 251 fit in <docno>.txt",
@@ -822,6 +829,20 @@ mod tests {
                 "unsafe docno must be refused: {doc_id:?}"
             );
         }
+    }
+
+    #[test]
+    fn document_names_docno_rejects_a_double_quote() {
+        for doc_id in ["FBIS3\"-1", "\"", "A\" || kMDItemFSName == \"B"] {
+            let error = document_names(&doc_ids(&[doc_id]), FILENAME_DOCNO, 42)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("double quote"), "{doc_id:?}: {error}");
+        }
+        assert!(
+            document_names(&doc_ids(&["FBIS3\"-1"]), FILENAME_OPAQUE, 42).is_ok(),
+            "the opaque strategy hashes the id, so the quote never reaches a name"
+        );
     }
 
     #[test]
