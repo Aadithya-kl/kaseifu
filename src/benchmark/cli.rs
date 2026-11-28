@@ -17,15 +17,19 @@ use super::gate::{IndexReport, check_index, check_index_layout_only};
 use super::qrels::{
     D2dManifest, DatasetInfo, Qrels, build_manifest, load_manifest, newest_manifest,
 };
-use super::run::{RunOutcome, RunRequest, collect_runs, comparison_table, evaluate, write_outputs};
+use super::run::{
+    RunOutcome, RunRequest, collect_runs, comparison_table, evaluate, jev_dry_run_payloads,
+    write_candidates, write_outputs,
+};
 use super::scatter::{
-    STRATEGY_FLAT, STRATEGY_UNIFORM, ScatterManifest, cleanup, scatter, verify_scatter,
+    FILENAME_DOCNO, FILENAME_OPAQUE, STRATEGY_FLAT, STRATEGY_UNIFORM, ScatterManifest, cleanup,
+    scatter_with_filename, verify_scatter,
 };
 use super::search::ScopedSearch;
 use super::systems::{Bm25Params, System};
 use super::{
-    BENCHMARK_ID, DEFAULT_INDEX_SAMPLES, DEFAULT_MAX_INPUTS, DEFAULT_SEED, DEFAULT_TIMEOUT_MS,
-    Workspace,
+    BENCHMARK_ID, DEFAULT_CANDIDATE_K, DEFAULT_INDEX_SAMPLES, DEFAULT_MAX_INPUTS, DEFAULT_SEED,
+    DEFAULT_TIMEOUT_MS, Workspace,
 };
 
 /// Output format of the command itself (the run JSON/CSV files are always
@@ -34,6 +38,17 @@ use super::{
 pub enum Format {
     Text,
     Json,
+}
+
+fn parse_candidate_k(value: &str) -> Result<usize, String> {
+    let parsed: usize = value
+        .parse()
+        .map_err(|_| format!("candidate K is not a non-negative integer: {value}"))?;
+    if parsed == 0 {
+        Err("candidate K must be at least 1".to_string())
+    } else {
+        Ok(parsed)
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -108,6 +123,11 @@ pub enum Command {
         /// Directory count for --strategy uniform.
         #[arg(long, default_value_t = 100)]
         directories: usize,
+
+        /// File name strategy: docno (original document id) or opaque
+        /// (seeded deterministic name). The extension is fixed to .txt.
+        #[arg(long, default_value = FILENAME_OPAQUE)]
+        filename: String,
     },
 
     /// Re-check the scattered corpus against its manifest.
@@ -123,9 +143,14 @@ pub enum Command {
         yes: bool,
     },
 
-    /// Evaluate one system over the frozen manifest.
+    /// Evaluate one system over the frozen manifest. kaseifu, spotlight and
+    /// jev require a ready Spotlight index; bm25, tfidf and random do not.
+    /// jev additionally needs --jev-candidates (a real Spotlight
+    /// candidates-spotlight sidecar) and one of --jev-dry-run (offline
+    /// payloads, no API call) or --jev-live (explicit opt-in live pilot, which
+    /// also requires --jev-preflight).
     Run {
-        /// kaseifu, bm25 or random.
+        /// kaseifu, bm25, tfidf, spotlight, random or jev.
         #[arg(long, default_value = "kaseifu")]
         system: String,
 
@@ -136,13 +161,63 @@ pub enum Command {
         #[arg(long, default_value_t = DEFAULT_TIMEOUT_MS)]
         timeout_ms: u64,
 
-        /// BM25 index size guard (0 = index every corpus document).
+        /// BM25/TF-IDF index size guard (0 = index every corpus document).
         #[arg(long, default_value_t = 0)]
         bm25_max_docs: usize,
+
+        /// Maximum ranked candidate ids kept per input; recall@K uses
+        /// thresholds at or below this value. Must be at least 1.
+        #[arg(
+            long,
+            default_value_t = DEFAULT_CANDIDATE_K,
+            value_parser = parse_candidate_k
+        )]
+        candidate_k: usize,
 
         /// Override the qrels path.
         #[arg(long, value_name = "FILE")]
         qrels: Option<PathBuf>,
+
+        /// Spotlight candidate sidecar for --system jev (a
+        /// candidates-<system>-<tag>.json sidecar mapping source doc ids to
+        /// candidate doc ids in rank order).
+        #[arg(long, value_name = "FILE")]
+        jev_candidates: Option<PathBuf>,
+
+        /// Build the Jev file-choice payloads offline and stop (no API call).
+        /// Writes a private runs/jev-payloads-<tag>[-N]/ directory (the suffix
+        /// keeps same-second runs apart) with a size/hash manifest.
+        #[arg(long, default_value_t = false)]
+        jev_dry_run: bool,
+
+        /// Explicit opt-in for the live Jev pilot (exactly one attempt per
+        /// eligible input, no retries, stop on the first
+        /// API/auth/server/invalid-response error or after 3 consecutive
+        /// transport failures).
+        /// Requires a ready Spotlight index, a real Spotlight candidate
+        /// sidecar, `--jev-preflight`, and a configured API key. The run
+        /// verifies the preflight (model, payload mode, D2D manifest,
+        /// candidate sidecar, every payload hash) and sends exactly the
+        /// reviewed bytes. Credentials are never printed; only payload hashes
+        /// and aggregate usage are logged.
+        #[arg(long, default_value_t = false)]
+        jev_live: bool,
+
+        /// Private preflight manifest from `--jev-dry-run` (the
+        /// `payloads-manifest.json` it printed). Required by `--jev-live`:
+        /// the live run refuses unless the preflight matches the current
+        /// model, payload mode, D2D manifest, candidate sidecar, and payload
+        /// bytes.
+        #[arg(long, value_name = "FILE", requires = "jev_live")]
+        jev_preflight: Option<PathBuf>,
+
+        /// Include the target document's `<TEXT>` body in each Jev
+        /// file-choice request. Off by default: requests carry target
+        /// filename/extension/type and candidate basenames only. Only the
+        /// target body is added; candidate bodies, full paths, qrels and
+        /// topic text never travel.
+        #[arg(long, default_value_t = false)]
+        jev_include_body: bool,
     },
 
     /// Measure the Phase 9 numbers (FFI, inference, session reuse, folder
@@ -225,6 +300,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
             strategy,
             seed,
             directories,
+            filename,
         } => scatter_command(
             cli,
             &workspace,
@@ -232,6 +308,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
             strategy,
             *seed,
             *directories,
+            filename,
         ),
         Command::VerifyScatter => verify_scatter_command(cli, &workspace),
         Command::Cleanup { execute, yes } => cleanup_command(cli, &workspace, *execute, *yes),
@@ -240,15 +317,29 @@ fn dispatch(cli: &Cli) -> Result<ExitCode> {
             seed,
             timeout_ms,
             bm25_max_docs,
+            candidate_k,
             qrels,
+            jev_candidates,
+            jev_dry_run,
+            jev_live,
+            jev_preflight,
+            jev_include_body,
         } => run_command(
             cli,
             &workspace,
-            System::parse(system)?,
-            *seed,
-            *timeout_ms,
-            *bm25_max_docs,
-            qrels.as_ref(),
+            RunOptions {
+                system: System::parse(system)?,
+                seed: *seed,
+                timeout_ms: *timeout_ms,
+                bm25_max_docs: *bm25_max_docs,
+                candidate_k: *candidate_k,
+                qrels: qrels.clone(),
+                jev_candidates: jev_candidates.clone(),
+                jev_dry_run: *jev_dry_run,
+                jev_live: *jev_live,
+                jev_preflight: jev_preflight.clone(),
+                jev_include_body: *jev_include_body,
+            },
         ),
         Command::Compare => compare_command(cli, &workspace),
         Command::Perf {
@@ -569,7 +660,12 @@ fn scatter_command(
     strategy: &str,
     seed: u64,
     directories: usize,
+    filename: &str,
 ) -> Result<ExitCode> {
+    if filename != FILENAME_OPAQUE && filename != FILENAME_DOCNO {
+        println!("FAIL filename: {filename} (expected {FILENAME_DOCNO} or {FILENAME_OPAQUE})");
+        return Ok(ExitCode::from(1));
+    }
     let source = source.cloned().unwrap_or_else(|| workspace.corpus_dir());
     if !source.is_dir() {
         println!(
@@ -587,7 +683,15 @@ fn scatter_command(
         .map(|path| Qrels::load(&path).map(|qrels| qrels.positive_doc_ids()))
         .transpose()?
         .unwrap_or_default();
-    let manifest = scatter(workspace, &source, strategy, seed, directories, &known)?;
+    let manifest = scatter_with_filename(
+        workspace,
+        &source,
+        strategy,
+        seed,
+        directories,
+        filename,
+        &known,
+    )?;
     let path = workspace.scatter_manifest_path();
     super::write_json(&path, &manifest)?;
 
@@ -636,12 +740,13 @@ fn verify_scatter_command(cli: &Cli, workspace: &Workspace) -> Result<ExitCode> 
     } else {
         println!("kaseifu-bench verify-scatter");
         println!(
-            "checked {} file(s): missing {} / size {} / digest {} / mtime {} / extra {}",
+            "checked {} file(s): missing {} / size {} / digest {} / mtime {} / filename {} / extra {}",
             report.checked,
             report.missing.len(),
             report.size_mismatch.len(),
             report.digest_mismatch.len(),
             report.mtime_mismatch.len(),
+            report.filename_mismatch.len(),
             report.extra_files.len()
         );
         for path in report
@@ -650,6 +755,7 @@ fn verify_scatter_command(cli: &Cli, workspace: &Workspace) -> Result<ExitCode> 
             .chain(&report.size_mismatch)
             .chain(&report.digest_mismatch)
             .chain(&report.mtime_mismatch)
+            .chain(&report.filename_mismatch)
             .chain(&report.extra_files)
             .take(5)
         {
@@ -703,15 +809,21 @@ fn cleanup_command(cli: &Cli, workspace: &Workspace, execute: bool, yes: bool) -
 // run / compare
 // ---------------------------------------------------------------------------
 
-fn run_command(
-    cli: &Cli,
-    workspace: &Workspace,
+struct RunOptions {
     system: System,
     seed: u64,
     timeout_ms: u64,
     bm25_max_docs: usize,
-    qrels_override: Option<&PathBuf>,
-) -> Result<ExitCode> {
+    candidate_k: usize,
+    qrels: Option<PathBuf>,
+    jev_candidates: Option<PathBuf>,
+    jev_dry_run: bool,
+    jev_live: bool,
+    jev_preflight: Option<PathBuf>,
+    jev_include_body: bool,
+}
+
+fn run_command(cli: &Cli, workspace: &Workspace, options: RunOptions) -> Result<ExitCode> {
     let (manifest_path, manifest) = load_manifest_for_run(workspace, cli.format)?;
     let Some(scatter_manifest) = load_scatter_manifest(workspace)? else {
         println!(
@@ -720,16 +832,31 @@ fn run_command(
         );
         return Ok(ExitCode::from(1));
     };
-    let qrels_path = qrels_path_of(workspace, qrels_override);
+    let qrels_path = qrels_path_of(workspace, options.qrels.as_ref());
     let qrels = Qrels::load(&qrels_path)
         .with_context(|| format!("cannot read qrels: {}", qrels_path.display()))?;
-    let gate = check_index(
+    let requires_gate = options.system.requires_spotlight_gate();
+    let sample_count = if requires_gate {
+        DEFAULT_INDEX_SAMPLES
+    } else {
+        0
+    };
+    let mut gate = check_index(
         workspace,
         &scatter_manifest,
-        DEFAULT_INDEX_SAMPLES,
-        timeout_ms,
+        sample_count,
+        options.timeout_ms,
     )?;
-    if !gate.ready {
+    if !requires_gate {
+        gate.ready = false;
+        gate.reasons
+            .push("Spotlight index was not checked for this body-only system".to_string());
+        println!(
+            "gate: Spotlight is not required for {} (body-only system)",
+            options.system.as_str()
+        );
+    }
+    if requires_gate && !gate.ready {
         println!(
             "FAIL index: refusing to evaluate ({} reason(s))",
             gate.reasons.len()
@@ -741,7 +868,7 @@ fn run_command(
         return Ok(ExitCode::from(1));
     }
 
-    let search = ScopedSearch::new(scatter_manifest.root.clone(), timeout_ms);
+    let search = ScopedSearch::new(scatter_manifest.root.clone(), options.timeout_ms);
     let request = RunRequest {
         workspace,
         manifest: &manifest,
@@ -749,16 +876,283 @@ fn run_command(
         scatter: &scatter_manifest,
         qrels: &qrels,
         gate: &gate,
-        system,
-        seed,
+        system: options.system,
+        seed: options.seed,
         bm25: Bm25Params::default(),
-        bm25_max_docs,
-        timeout_ms,
+        bm25_max_docs: options.bm25_max_docs,
+        candidate_k: options.candidate_k,
+        timeout_ms: options.timeout_ms,
         timeout_counter: Some(search.timeout_counter()),
     };
+    if options.system == System::Jev {
+        return jev_command(cli, &request, &options);
+    }
     let outcome = evaluate(&request, |query, limit| search.search(query, limit))?;
     let (json_path, csv_path) = write_outputs(workspace, &outcome.report, &outcome.rows)?;
-    print_run(cli, &outcome, &json_path, &csv_path);
+    let candidates_path = write_candidates(workspace, &outcome.report, &outcome.rows)?;
+    print_run(cli, &outcome, &json_path, &csv_path, &candidates_path);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `run --system jev`: offline payload preflight (`--jev-dry-run`) or the
+/// live pilot (`--jev-live`).
+///
+/// The live path hard-refuses unless the Spotlight gate passed (checked by
+/// the caller), a real Spotlight candidate sidecar is given, a reviewed
+/// `--jev-preflight` manifest is given, and an API key resolves.
+/// `--jev-include-body` adds the target document body to every payload;
+/// without it the request is metadata-only. Nothing is capped, and only
+/// payload hashes and aggregate usage are logged, never credentials, bodies,
+/// or per-document choices.
+fn jev_command(cli: &Cli, request: &RunRequest<'_>, options: &RunOptions) -> Result<ExitCode> {
+    let workspace = request.workspace;
+    let scatter_manifest = request.scatter;
+    let manifest = request.manifest;
+    let Some(sidecar_path) = options.jev_candidates.as_ref() else {
+        println!("FAIL jev: --jev-candidates <candidates-sidecar.json> is required");
+        println!(
+            "note: use the Spotlight candidate sidecar (runs/candidates-spotlight-<tag>.json)"
+        );
+        return Ok(ExitCode::from(1));
+    };
+    let payload: super::run::CandidatePayload = super::read_json(sidecar_path)
+        .with_context(|| format!("cannot read candidates sidecar {}", sidecar_path.display()))?;
+    if payload.system != System::Spotlight.as_str() {
+        println!(
+            "FAIL jev: --jev-candidates must be a real Spotlight sidecar (runs/candidates-spotlight-<tag>.json), not '{}'",
+            payload.system
+        );
+        println!("note: BM25/TF-IDF outputs are not an approved candidate source");
+        return Ok(ExitCode::from(1));
+    }
+    let candidates: std::collections::BTreeMap<String, Vec<String>> = payload
+        .inputs
+        .into_iter()
+        .map(|input| (input.source_doc_id, input.candidates))
+        .collect();
+    // The reviewed plan is tied to these exact sidecar bytes, so hash the file
+    // once and use the same value for the preflight and the live check.
+    let candidates_sha256 = super::sha256_file(sidecar_path)?;
+    if options.jev_dry_run {
+        return jev_dry_run_command(
+            cli,
+            workspace,
+            scatter_manifest,
+            manifest,
+            &candidates,
+            &candidates_sha256,
+            options.jev_include_body,
+        );
+    }
+    if !options.jev_live {
+        println!("FAIL jev: live Jev calls need explicit opt-in --jev-live");
+        println!("note: rerun with --jev-dry-run for offline payloads (no API call)");
+        return Ok(ExitCode::from(1));
+    }
+    let Some(preflight_path) = options.jev_preflight.as_ref() else {
+        println!(
+            "FAIL jev: live Jev calls need the reviewed preflight (--jev-preflight <payloads-manifest.json>); no call was made"
+        );
+        println!("note: build and review it with --jev-dry-run first");
+        return Ok(ExitCode::from(1));
+    };
+    jev_live_command(
+        cli,
+        request,
+        &candidates,
+        &candidates_sha256,
+        options.jev_include_body,
+        preflight_path,
+    )
+}
+
+fn jev_dry_run_command(
+    cli: &Cli,
+    workspace: &Workspace,
+    scatter_manifest: &ScatterManifest,
+    manifest: &D2dManifest,
+    candidates: &std::collections::BTreeMap<String, Vec<String>>,
+    candidates_sha256: &str,
+    include_body: bool,
+) -> Result<ExitCode> {
+    // Credential-free model resolution only (env → checkout `.env` → user
+    // TOML → default); the key and the Keychain are never consulted, so the
+    // dry-run stays offline. The live path must match this alias.
+    let model = crate::classifier::jev::resolve_jev_model();
+    let (dir, dry) = jev_dry_run_payloads(
+        workspace,
+        scatter_manifest,
+        manifest,
+        candidates,
+        candidates_sha256,
+        include_body,
+        &model,
+    )?;
+    println!("{}", jev_dry_run_report(cli.format, &dry, &dir));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The complete stdout of one dry run.
+///
+/// JSON mode is aggregate-only and path-free: per-input ids, private paths and
+/// payload text stay in the `0600` artifacts. Text mode is the operator view
+/// and names the private preflight to pass to `--jev-live`.
+fn jev_dry_run_report(format: Format, dry: &super::run::JevDryRunManifest, dir: &Path) -> String {
+    if format == Format::Json {
+        return serde_json::to_string_pretty(&dry.summary())
+            .expect("the preflight summary serializes");
+    }
+    let mut out = String::new();
+    out.push_str("kaseifu-bench run --system jev --jev-dry-run\n");
+    out.push_str(&format!(
+        "model: {} (preflight and live payloads use this alias)\n",
+        dry.model
+    ));
+    out.push_str(&format!(
+        "payloads: {} requests / {} bytes / token upper bound {} / estimated spend ${:.5}\n",
+        dry.requests, dry.total_bytes, dry.token_upper_bound, dry.estimated_spend_usd
+    ));
+    out.push_str(&format!("payload: {}\n", payload_mode(dry.include_body)));
+    if dry.include_body {
+        out.push_str(&format!(
+            "body: {} request(s) carried no <TEXT> body\n",
+            dry.summary().bodies_missing
+        ));
+    }
+    out.push_str(&format!(
+        "preflight: {}\n",
+        dir.join(super::run::JEV_PAYLOAD_MANIFEST_FILE).display()
+    ));
+    out.push_str(&format!("dir: {}\n", dir.display()));
+    out
+}
+
+/// One line describing what a payload carries (printed, never the text).
+fn payload_mode(include_body: bool) -> &'static str {
+    if include_body {
+        "body-inclusive (target <TEXT> body, candidate filenames)"
+    } else {
+        "metadata-only (target metadata, candidate filenames)"
+    }
+}
+
+/// The live Jev pilot: exactly one file-choice attempt per eligible input
+/// against the fixed Spotlight top-20 sets, serially, with no retries,
+/// immediate stop on authentication/API/server errors, and a stop after 3
+/// consecutive transport failures. Request count, bytes, reported tokens and
+/// cost are reported; nothing is capped.
+///
+/// `preflight` is the reviewed private manifest. The run verifies the model,
+/// payload mode, D2D manifest, candidate sidecar and every payload hash, then
+/// sends exactly those bytes; it never rebuilds a request at call time.
+///
+/// Credentials resolve from the process environment or the checkout-local
+/// `.env` (run with the canonical checkout as the working directory); the
+/// key is never printed, stored, or logged. Terminal output carries only
+/// per-call payload hashes and the aggregate usage/cost report.
+fn jev_live_command(
+    cli: &Cli,
+    request: &RunRequest<'_>,
+    candidates: &std::collections::BTreeMap<String, Vec<String>>,
+    candidates_sha256: &str,
+    include_body: bool,
+    preflight_path: &Path,
+) -> Result<ExitCode> {
+    use crate::auth::keychain::KeychainStore;
+    use crate::classifier::jev::{FileChoiceAnswer, JevError, RealJevIntegration};
+    use crate::config::{CliOverrides, loader::load_user, resolve_with_env};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let store = KeychainStore::production();
+    let file = load_user().unwrap_or_default();
+    let resolved = resolve_with_env(&CliOverrides::default(), &file, &store)
+        .context("cannot resolve Jev configuration; run from the checkout holding .env")?;
+    let adapter = RealJevIntegration::from_resolved(&resolved.jev);
+    if !adapter.has_api_key() {
+        println!(
+            "FAIL jev: no API key is configured (KASEIFU_KEY_SOURCE=env with a local .env, or the Keychain); no call was made"
+        );
+        return Ok(ExitCode::from(1));
+    }
+    println!(
+        "auth: API key configured (origin: {})",
+        resolved.api_key_origin.label()
+    );
+    // The preflight was built with the credential-free model resolution.
+    // `load_jev_preflight` refuses any mismatch with the fully resolved model.
+    let model = resolved.jev.model.clone();
+    println!("model: {model} (the preflight must match this alias)");
+    println!("payload: {}", payload_mode(include_body));
+    let inputs = super::run::load_jev_preflight(
+        preflight_path,
+        request.scatter,
+        request.manifest,
+        candidates,
+        candidates_sha256,
+        include_body,
+        &model,
+    )?;
+    let total_bytes: usize = inputs.iter().map(|input| input.payload.len()).sum();
+    println!(
+        "preflight: {} reviewed request(s) / {} payload bytes / token upper bound {} / est spend ${:.5}",
+        inputs.len(),
+        total_bytes,
+        total_bytes,
+        total_bytes as f64 * super::run::JEV_PRICE_PER_MTOK_USD / 1_000_000.0,
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build the live-call runtime")?;
+    let calls = AtomicUsize::new(0);
+    let decide = |input: &super::run::JevLiveInput| -> Result<FileChoiceAnswer, JevError> {
+        let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+        println!(
+            "jev live call {call}: payload sha={} sending reviewed bytes (single attempt, no retry)",
+            &input.payload_sha256[..input.payload_sha256.len().min(12)]
+        );
+        let answer = runtime.block_on(adapter.decide_file_choice_payload(&input.payload));
+        match &answer {
+            Ok(answer) => println!(
+                "jev live call {call}: {}",
+                if answer
+                    .choice
+                    .as_deref()
+                    .is_none_or(|choice| choice == "NONE")
+                {
+                    "none"
+                } else {
+                    "ok"
+                }
+            ),
+            Err(JevError::TransportError(_)) => {
+                println!("jev live call {call}: transport error (recorded as a failed input)")
+            }
+            Err(_) => {
+                println!("jev live call {call}: fatal API/configuration error (stopping the pilot)")
+            }
+        }
+        answer
+    };
+    let outcome =
+        super::run::evaluate_jev_live(request, candidates, &inputs, include_body, &decide)?;
+    let (json_path, csv_path) = write_outputs(request.workspace, &outcome.report, &outcome.rows)?;
+    let candidates_path = write_candidates(request.workspace, &outcome.report, &outcome.rows)?;
+    print_run(cli, &outcome, &json_path, &csv_path, &candidates_path);
+    if let Some(stats) = &outcome.report.diagnostics.jev_live {
+        println!(
+            "jev live: {} requests ({} attempts, no retries) / {} failed / {} none / {} without body / reported tokens {} / upper bound {} / est spend ${:.5} / reported spend ${:.5}",
+            stats.requests,
+            stats.requests,
+            stats.failed,
+            stats.none_count,
+            stats.inputs_without_body,
+            stats.input_tokens_reported,
+            stats.token_upper_bound,
+            stats.estimated_spend_usd,
+            stats.reported_spend_usd
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -776,7 +1170,13 @@ fn load_manifest_for_run(workspace: &Workspace, format: Format) -> Result<(PathB
     Ok((path, manifest))
 }
 
-fn print_run(cli: &Cli, outcome: &RunOutcome, json_path: &Path, csv_path: &Path) {
+fn print_run(
+    cli: &Cli,
+    outcome: &RunOutcome,
+    json_path: &Path,
+    csv_path: &Path,
+    candidates_path: &Path,
+) {
     if cli.format == Format::Json {
         let _ = emit_json(&outcome.report);
         return;
@@ -790,6 +1190,17 @@ fn print_run(cli: &Cli, outcome: &RunOutcome, json_path: &Path, csv_path: &Path)
         report.results.hit_at_1,
         report.results.coverage,
         report.auxiliary.no_result_rate
+    );
+    let recall: Vec<String> = report
+        .results
+        .recall_at_k
+        .iter()
+        .map(|(key, value)| format!("@{key}={value:.4}"))
+        .collect();
+    println!(
+        "recall {} / candidate k {}",
+        recall.join(" "),
+        report.reproducibility.settings.candidate_k
     );
     println!(
         "latency ms: mean {:.1} / median {:.1} / p95 {:.1} / max {:.1}",
@@ -816,6 +1227,7 @@ fn print_run(cli: &Cli, outcome: &RunOutcome, json_path: &Path, csv_path: &Path)
     println!("info source: {}", report.reproducibility.information_source);
     println!("json: {}", json_path.display());
     println!("csv:  {}", csv_path.display());
+    println!("candidates: {}", candidates_path.display());
     println!("constraints:");
     for line in &report.constraints {
         println!("  - {line}");
@@ -838,6 +1250,7 @@ fn compare_command(cli: &Cli, workspace: &Workspace) -> Result<ExitCode> {
                     "hits": report.results.hits,
                     "hit_at_1": report.results.hit_at_1,
                     "coverage": report.results.coverage,
+                    "recall_at_k": report.results.recall_at_k,
                     "no_result_rate": report.auxiliary.no_result_rate,
                     "latency_ms_mean": report.auxiliary.latency_ms.mean,
                     "candidate_count_mean": report.auxiliary.candidate_count.mean,
@@ -864,6 +1277,7 @@ fn compare_command(cli: &Cli, workspace: &Workspace) -> Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::scatter::scatter;
     use super::*;
     use clap::CommandFactory;
 
@@ -905,6 +1319,20 @@ mod tests {
     }
 
     #[test]
+    fn scatter_filename_defaults_to_opaque() {
+        let cli = Cli::try_parse_from(["kaseifu-bench", "scatter"]).unwrap();
+        match cli.command {
+            Command::Scatter { filename, .. } => assert_eq!(filename, FILENAME_OPAQUE),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["kaseifu-bench", "scatter", "--filename", "docno"]).unwrap();
+        match cli.command {
+            Command::Scatter { filename, .. } => assert_eq!(filename, FILENAME_DOCNO),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
     fn run_defaults_match_the_documented_settings() {
         let cli = Cli::try_parse_from(["kaseifu-bench", "run", "--system", "bm25"]).unwrap();
         match cli.command {
@@ -913,16 +1341,444 @@ mod tests {
                 seed,
                 timeout_ms,
                 bm25_max_docs,
+                candidate_k,
                 qrels,
+                jev_candidates,
+                jev_dry_run,
+                jev_live,
+                jev_preflight,
+                jev_include_body,
             } => {
                 assert_eq!(system, "bm25");
                 assert_eq!(seed, DEFAULT_SEED);
                 assert_eq!(timeout_ms, DEFAULT_TIMEOUT_MS);
                 assert_eq!(bm25_max_docs, 0);
+                assert_eq!(candidate_k, DEFAULT_CANDIDATE_K);
                 assert_eq!(qrels, None);
+                assert_eq!(jev_candidates, None);
+                assert!(!jev_dry_run);
+                assert!(!jev_live);
+                assert_eq!(jev_preflight, None);
+                assert!(!jev_include_body, "body inclusion is opt-in");
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn run_accepts_new_systems_and_candidate_k() {
+        let cli = Cli::try_parse_from([
+            "kaseifu-bench",
+            "run",
+            "--system",
+            "tfidf",
+            "--candidate-k",
+            "5",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Run {
+                system,
+                candidate_k,
+                ..
+            } => {
+                assert_eq!(system, "tfidf");
+                assert_eq!(candidate_k, 5);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["kaseifu-bench", "run", "--system", "spotlight"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["kaseifu-bench", "run", "--candidate-k", "0"]).is_err(),
+            "candidate K must be at least 1"
+        );
+    }
+
+    #[test]
+    fn run_accepts_jev_with_candidates_and_dry_run() {
+        let cli = Cli::try_parse_from([
+            "kaseifu-bench",
+            "run",
+            "--system",
+            "jev",
+            "--jev-candidates",
+            "/tmp/candidates-spotlight-x.json",
+            "--jev-dry-run",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Run {
+                system,
+                jev_candidates,
+                jev_dry_run,
+                jev_live,
+                ..
+            } => {
+                assert_eq!(system, "jev");
+                assert_eq!(
+                    jev_candidates,
+                    Some(PathBuf::from("/tmp/candidates-spotlight-x.json"))
+                );
+                assert!(jev_dry_run);
+                assert!(!jev_live);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["kaseifu-bench", "run", "--system", "jev"]).is_ok());
+        let cli = Cli::try_parse_from([
+            "kaseifu-bench",
+            "run",
+            "--system",
+            "jev",
+            "--jev-candidates",
+            "/tmp/candidates-spotlight-x.json",
+            "--jev-live",
+            "--jev-preflight",
+            "/tmp/jev-payloads-x/payloads-manifest.json",
+            "--jev-include-body",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Run {
+                jev_live,
+                jev_preflight,
+                jev_include_body,
+                ..
+            } => {
+                assert!(jev_live);
+                assert_eq!(
+                    jev_preflight,
+                    Some(PathBuf::from("/tmp/jev-payloads-x/payloads-manifest.json"))
+                );
+                assert!(jev_include_body, "the body is an explicit opt-in");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "kaseifu-bench",
+                "run",
+                "--system",
+                "jev",
+                "--jev-preflight",
+                "/tmp/jev-payloads-x/payloads-manifest.json",
+            ])
+            .is_err(),
+            "the preflight only means something for --jev-live"
+        );
+    }
+
+    #[test]
+    fn jev_dry_run_json_is_aggregate_only() {
+        let manifest = super::super::run::JevDryRunManifest {
+            system: "jev".to_string(),
+            model: "jev-1.14.0".to_string(),
+            include_body: true,
+            d2d_manifest_sha256: "d2d-digest".to_string(),
+            candidates_sha256: "sidecar-digest".to_string(),
+            requests: 1,
+            total_bytes: 1234,
+            token_upper_bound: 1234,
+            estimated_spend_usd: 0.000_05,
+            payloads: vec![super::super::run::JevPayloadRecord {
+                source_doc_id: "DOC-SECRET-1".to_string(),
+                payload_file: "payload-abc.json".to_string(),
+                candidate_count: 2,
+                body_included: true,
+                bytes: 1234,
+                sha256: "payload-digest".to_string(),
+            }],
+        };
+        let dir = Path::new("/private/secret/jev-payloads-20260101T000000Z");
+        let json = jev_dry_run_report(Format::Json, &manifest, dir);
+        assert!(
+            json.trim_start().starts_with('{'),
+            "JSON mode prints JSON and nothing before it: {json}"
+        );
+        let value: serde_json::Value = serde_json::from_str(&json).expect("stdout is pure JSON");
+        assert!(json.contains("jev-1.14.0"));
+        assert!(json.contains("d2d-digest"));
+        for forbidden in [
+            "DOC-SECRET-1",
+            "payload-abc",
+            "/private/secret",
+            "body text",
+            "source_doc_id",
+        ] {
+            assert!(!json.contains(forbidden), "leaked {forbidden}: {json}");
+        }
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("summary object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "bodies_missing",
+                "candidates_sha256",
+                "d2d_manifest_sha256",
+                "estimated_spend_usd",
+                "include_body",
+                "model",
+                "requests",
+                "system",
+                "token_upper_bound",
+                "total_bytes",
+            ]
+        );
+        assert_eq!(value["bodies_missing"], serde_json::json!(0));
+        // Text mode is the operator view and names the private preflight.
+        let text = jev_dry_run_report(Format::Text, &manifest, dir);
+        assert!(text.contains("payloads-manifest.json"));
+        assert!(text.contains("body: 0 request(s) carried no <TEXT> body"));
+        assert!(!text.contains("DOC-SECRET-1"));
+        assert!(!text.contains("body text"));
+    }
+
+    struct CliFixture {
+        root: PathBuf,
+        workspace: Workspace,
+        manifest: D2dManifest,
+        manifest_path: PathBuf,
+        scatter: ScatterManifest,
+        qrels: Qrels,
+        gate: super::super::gate::IndexReport,
+    }
+
+    impl Drop for CliFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn jev_cli_full_fixture(name: &str) -> CliFixture {
+        let root = std::env::temp_dir().join(format!(
+            "v016-jev-cli-{}-{}-{:?}",
+            std::process::id(),
+            name,
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let workspace = Workspace::from_root(root.join("workspace"));
+        workspace.ensure_layout().unwrap();
+        let source = root.join("datasets/imported");
+        for (docno, body) in [("DOC-1", "alpha"), ("DOC-2", "beta")] {
+            let path = source.join(format!("{docno}.txt"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                format!("<DOC>\n<DOCNO>{docno}</DOCNO>\n<TEXT>\n{body}\n</TEXT>\n</DOC>\n"),
+            )
+            .unwrap();
+        }
+        let text = "301 0 DOC-1 1\n301 0 DOC-2 2\n";
+        let qrels = Qrels::parse(text).expect("fixture qrels");
+        let known = qrels.positive_doc_ids();
+        let scatter = scatter(&workspace, &source, STRATEGY_FLAT, 42, 1, &known).expect("scatter");
+        let dataset = DatasetInfo {
+            name: "fixture".to_string(),
+            version: "fixture".to_string(),
+            source_url: "fixture".to_string(),
+            sha256: crate::benchmark::sha256_bytes(text.as_bytes()),
+            bytes: text.len() as u64,
+            topics_total: qrels.summary.topics_total,
+            topics_missing: qrels.summary.topics_missing.clone(),
+            qrels_lines: qrels.summary.qrels_lines,
+            positive_judgments: qrels.summary.positive_judgments,
+            rel_histogram: qrels.summary.rel_histogram.clone(),
+            judged_docs: qrels.summary.judged_docs,
+            positive_docs: qrels.summary.positive_docs,
+        };
+        let manifest = build_manifest(&qrels, dataset, 42, 0).expect("manifest");
+        let manifest_path = workspace.manifests_dir().join("d2d-seed42-all.json");
+        super::super::write_json(&manifest_path, &manifest).unwrap();
+        let gate = super::super::gate::IndexReport {
+            ready: true,
+            reasons: Vec::new(),
+            root: workspace.scattered_dir().to_string_lossy().to_string(),
+            corpus_present: true,
+            documents: 2,
+            samples: Vec::new(),
+            exclusions: Default::default(),
+            mdutil_volume_root: "Indexing enabled.".to_string(),
+            mdutil_data_volume: "Indexing enabled.".to_string(),
+            indexing_enabled: Some(true),
+            macos: super::super::macos_version(),
+            checked_at: "fixture".to_string(),
+            timeout_ms: 1000,
+        };
+        CliFixture {
+            root,
+            workspace,
+            manifest,
+            manifest_path,
+            scatter,
+            qrels,
+            gate,
+        }
+    }
+
+    fn jev_request(fx: &CliFixture) -> RunRequest<'_> {
+        RunRequest {
+            workspace: &fx.workspace,
+            manifest: &fx.manifest,
+            manifest_path: fx.manifest_path.clone(),
+            scatter: &fx.scatter,
+            qrels: &fx.qrels,
+            gate: &fx.gate,
+            system: System::Jev,
+            seed: DEFAULT_SEED,
+            bm25: Bm25Params::default(),
+            bm25_max_docs: 0,
+            candidate_k: DEFAULT_CANDIDATE_K,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            timeout_counter: None,
+        }
+    }
+
+    fn jev_cli_options(candidates: Option<PathBuf>, dry_run: bool) -> RunOptions {
+        RunOptions {
+            system: System::Jev,
+            seed: DEFAULT_SEED,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            bm25_max_docs: 0,
+            candidate_k: DEFAULT_CANDIDATE_K,
+            qrels: None,
+            jev_candidates: candidates,
+            jev_dry_run: dry_run,
+            jev_live: false,
+            jev_preflight: None,
+            jev_include_body: false,
+        }
+    }
+
+    #[test]
+    fn jev_dry_run_writes_payloads_and_live_is_refused() {
+        let fx = jev_cli_full_fixture("cli-dry-run");
+        let cli = Cli {
+            workspace: None,
+            format: Format::Text,
+            command: Command::Compare,
+        };
+        let candidates_path = fx
+            .workspace
+            .runs_dir()
+            .join("candidates-spotlight-fixture.json");
+        super::super::write_json(
+            &candidates_path,
+            &serde_json::json!({
+                "system": "spotlight",
+                "candidate_k": 20,
+                "inputs": [
+                    {"source_doc_id": "DOC-1", "candidates": ["DOC-2"]},
+                    {"source_doc_id": "DOC-3", "candidates": []},
+                ],
+            }),
+        )
+        .unwrap();
+        let options = jev_cli_options(Some(candidates_path), true);
+        let request = jev_request(&fx);
+        let code = jev_command(&cli, &request, &options).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let runs: Vec<String> = std::fs::read_dir(fx.workspace.runs_dir())
+            .unwrap()
+            .filter_map(|entry| {
+                entry
+                    .ok()
+                    .map(|entry| entry.file_name().to_string_lossy().to_string())
+            })
+            .collect();
+        assert!(
+            runs.iter().any(|name| name.starts_with("jev-payloads-")),
+            "dry run writes a payload dir: {runs:?}"
+        );
+        let payload_dir = || -> PathBuf {
+            std::fs::read_dir(fx.workspace.runs_dir())
+                .unwrap()
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("jev-payloads-"))
+                })
+                .max()
+                .expect("a payload dir")
+        };
+        let read_manifest = |dir: &Path| -> super::super::run::JevDryRunManifest {
+            super::super::read_json(&dir.join(super::super::run::JEV_PAYLOAD_MANIFEST_FILE))
+                .expect("manifest")
+        };
+        let read_payload = |dir: &Path, doc_id: &str| -> serde_json::Value {
+            let manifest = read_manifest(dir);
+            let record = manifest
+                .payloads
+                .iter()
+                .find(|record| record.source_doc_id == doc_id)
+                .expect("payload record");
+            super::super::read_json(&dir.join(&record.payload_file)).expect("payload")
+        };
+        let dir = payload_dir();
+        let dry = read_manifest(&dir);
+        assert!(!dry.include_body, "the default payload is metadata-only");
+        assert!(
+            read_payload(&dir, "DOC-1")["state"]["target"]
+                .get("body")
+                .is_none(),
+            "the default payload carries no body"
+        );
+        let mut body_options = jev_cli_options(options.jev_candidates.clone(), true);
+        body_options.jev_include_body = true;
+        let code = jev_command(&cli, &request, &body_options).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let dir = payload_dir();
+        assert!(
+            read_manifest(&dir).include_body,
+            "the opt-in payload records its mode"
+        );
+        assert_eq!(
+            read_payload(&dir, "DOC-1")["state"]["target"]["body"],
+            serde_json::json!("alpha"),
+            "the opt-in payload carries only the target document body"
+        );
+        let code = jev_command(
+            &cli,
+            &request,
+            &jev_cli_options(options.jev_candidates.clone(), false),
+        )
+        .unwrap();
+        assert_eq!(
+            code,
+            ExitCode::from(1),
+            "live Jev calls need explicit opt-in"
+        );
+        let mut live_without_preflight = jev_cli_options(options.jev_candidates.clone(), false);
+        live_without_preflight.jev_live = true;
+        let code = jev_command(&cli, &request, &live_without_preflight).unwrap();
+        assert_eq!(
+            code,
+            ExitCode::from(1),
+            "live Jev calls need the reviewed preflight before any config access"
+        );
+        let code = jev_command(&cli, &request, &jev_cli_options(None, true)).unwrap();
+        assert_eq!(code, ExitCode::from(1), "candidates sidecar is required");
+        let bm25_path = fx.workspace.runs_dir().join("candidates-bm25-fixture.json");
+        super::super::write_json(
+            &bm25_path,
+            &serde_json::json!({
+                "system": "bm25",
+                "candidate_k": 20,
+                "inputs": [{"source_doc_id": "DOC-1", "candidates": ["DOC-2"]}],
+            }),
+        )
+        .unwrap();
+        let code = jev_command(&cli, &request, &jev_cli_options(Some(bm25_path), true)).unwrap();
+        assert_eq!(
+            code,
+            ExitCode::from(1),
+            "only a real Spotlight sidecar is an approved candidate source"
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! `documents/plans/user/20261014b.md` (kaseifu TREC Benchmark): derive a
 //! document-to-document (D2D) ground truth from the official TREC Robust04
 //! qrels, run kaseifu's existing Discovery to pick one related document, and
-//! measure Hit@1.
+//! measure Hit@1 plus candidate recall@K.
 //!
 //! Design boundaries (see `documents/plans/dev/20261014g-trec-benchmark-d2d.md`):
 //!
@@ -40,6 +40,9 @@ pub const BENCHMARK_ID: &str = "trec-robust04-derived-d2d";
 /// Default seed for every deterministic choice (sampling, scattering,
 /// Random baseline).
 pub const DEFAULT_SEED: u64 = 42;
+
+/// Default number of candidate document ids kept per input.
+pub const DEFAULT_CANDIDATE_K: usize = 100;
 
 /// Default number of evaluated inputs (see `prepare --max-inputs`).
 pub const DEFAULT_MAX_INPUTS: usize = 200;
