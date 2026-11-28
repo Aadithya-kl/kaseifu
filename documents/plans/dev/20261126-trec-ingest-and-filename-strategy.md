@@ -52,7 +52,7 @@ failure, 2 usage/policy/unsafe path.
 | F1-7 | Existing output | A non-empty output directory or an existing target file aborts before writing; an existing empty directory is replaced only after the staging directory is complete |
 | F1-8 | Duplicate docno (same or different archive) | Fails naming both member/offset locations; nothing written |
 | F1-9 | Case-insensitive collision (`ABC-1` / `abc-1`) | Fails as an APFS case-folding collision; nothing written |
-| F1-10 | Unsafe docno (`../evil`, `A/B`, `A:B`, control char, empty, `.`, `..`, leading/trailing space, overlong) | Each is rejected with the offending value and location; nothing written |
+| F1-10 | Unsafe docno (`../evil`, `A/B`, `A:B`, `A"B`, control char, empty, `.`, `..`, leading/trailing space, overlong) | Each is rejected with the offending value and location; nothing written |
 | F1-11 | Malformed SGML (missing `</DOCNO>`, two real DOCNO, nested `<DOC>`, missing `</DOC>`, no block, arbitrary gap text, unclosed comment or declaration, unsupported `<!...>`) | Fails with member and byte offset; nothing written; a comments-only or declarations-only non-AUX member fails explicitly with `member contains no <DOC> block`; AUX path members are skipped before parsing; comments/declarations inside blocks are preserved and their tag-like text is ignored |
 | F1-12 | Unsafe tar members (symlink, hardlink, device, absolute name, `..` component) | Fails before any write; never calls `extract`/`extractall` |
 | F1-13 | Unsafe output (inside repo, inside archive directory, ancestor of archive, existing file) | Fails before any write |
@@ -87,7 +87,7 @@ failure, 2 usage/policy/unsafe path.
 | F2-2 | `--filename docno` | File stem equals the document id, extension `.txt`, in both `flat` and `uniform`; manifest value `docno` |
 | F2-3 | Extension equality across A/B/C/D | Every strategy writes `.txt`, so only the name changes between A/C and B/D |
 | F2-4 | Determinism | Same source, seed, strategy and filename strategy give identical relative paths and `tree_sha256`; directory placement for A equals B and for C equals D |
-| F2-5 | Collision and unsafe ids | Case-folding duplicates and ids with `/`, `\`, `:`, control characters, a leading dot or overlong names fail before any file is created |
+| F2-5 | Collision and unsafe ids | Case-folding duplicates and ids with `/`, `\`, `:`, `"`, control characters, a leading dot or overlong names fail before any file is created |
 | F2-6 | `verify-scatter` | A docno manifest verifies; changing a manifest to `docno` without renaming files reports `filename_mismatch` and fails; an unknown strategy is an error |
 | F2-7 | CLI help and validation | `kaseifu-bench scatter --help` shows `--filename <docno\|opaque>` with default `opaque`; `--filename bogus` fails before scattering |
 | F2-8 | Reports | `run` keeps recording `scattering.filename_strategy` unchanged for both strategies |
